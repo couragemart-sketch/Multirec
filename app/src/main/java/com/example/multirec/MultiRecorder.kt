@@ -1,7 +1,6 @@
 package com.example.multirec
 
 import android.annotation.SuppressLint
-import android.content.ContentValues
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -9,18 +8,14 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.os.Handler
 import android.os.Looper
-import android.provider.MediaStore
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Records all channels of a USB audio interface at once.
- * Each channel is written to its own temporary raw file while recording,
- * then saved as a separate mono WAV in Music/MultiRec when you stop.
+ * Captures all channels of the USB interface at once, but only writes the
+ * channels you selected (one raw temp file per channel). Exporter turns
+ * those into WAV files and a mix when you stop.
  */
 class MultiRecorder(private val context: Context) {
 
@@ -32,10 +27,11 @@ class MultiRecorder(private val context: Context) {
     private var record: AudioRecord? = null
     private var worker: Thread? = null
     @Volatile private var running = false
-    private var stamp = ""
 
     var activeChannels = 0
         private set
+
+    private fun rawFile(i: Int) = File(context.cacheDir, "ch${i + 1}.raw")
 
     private fun findUsbInput(): AudioDeviceInfo? {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -47,7 +43,7 @@ class MultiRecorder(private val context: Context) {
 
     /** Returns null on success, or an error message. onPeaks runs on the main thread. */
     @SuppressLint("MissingPermission")
-    fun start(onPeaks: (IntArray) -> Unit): String? {
+    fun start(selected: BooleanArray, onPeaks: (IntArray) -> Unit): String? {
         val device = findUsbInput()
             ?: return "No USB audio interface found. Plug in the M6 first."
 
@@ -73,9 +69,9 @@ class MultiRecorder(private val context: Context) {
         rec.setPreferredDevice(device)
         activeChannels = rec.channelCount
 
-        stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        for (i in 0 until CHANNELS) rawFile(i).delete()
         val outs = Array(CHANNELS) { i ->
-            BufferedOutputStream(FileOutputStream(File(context.cacheDir, "ch${i + 1}.raw")))
+            if (selected[i]) BufferedOutputStream(FileOutputStream(rawFile(i)), 65536) else null
         }
 
         record = rec
@@ -104,57 +100,33 @@ class MultiRecorder(private val context: Context) {
                         if (a > peaks[c]) peaks[c] = a
                     }
                 }
-                for (c in 0 until CHANNELS) outs[c].write(chBytes[c], 0, frameCount * 2)
+                for (c in 0 until CHANNELS) outs[c]?.write(chBytes[c], 0, frameCount * 2)
                 counter++
                 if (counter % 5 == 0) {
                     val copy = peaks.copyOf()
                     main.post { onPeaks(copy) }
                 }
             }
-            outs.forEach { it.close() }
+            outs.forEach { it?.close() }
         }
         worker!!.start()
         return null
     }
 
-    /** Stops recording and saves one WAV per channel. onDone runs on the main thread. */
-    fun stop(onDone: (String) -> Unit) {
+    /** Stops recording. onDone runs on the main thread once the raw files are complete. */
+    fun stop(onDone: () -> Unit) {
         running = false
+        val main = Handler(Looper.getMainLooper())
         Thread {
             worker?.join()
-            record?.let {
-                it.stop()
-                it.release()
+            try {
+                record?.stop()
+            } catch (e: IllegalStateException) {
+                // already stopped
             }
+            record?.release()
             record = null
-            val saved = export()
-            Handler(Looper.getMainLooper()).post {
-                onDone("Saved $saved WAV files in Music/MultiRec")
-            }
+            main.post { onDone() }
         }.start()
-    }
-
-    private fun export(): Int {
-        var saved = 0
-        val resolver = context.contentResolver
-        for (i in 0 until CHANNELS) {
-            val raw = File(context.cacheDir, "ch${i + 1}.raw")
-            if (!raw.exists()) continue
-            val values = ContentValues().apply {
-                put(MediaStore.Audio.Media.DISPLAY_NAME, "${stamp}_ch${i + 1}.wav")
-                put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
-                put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/MultiRec")
-            }
-            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    out.write(wavHeader(raw.length(), SAMPLE_RATE, 1, 16))
-                    raw.inputStream().use { it.copyTo(out) }
-                }
-                saved++
-            }
-            raw.delete()
-        }
-        return saved
     }
 }

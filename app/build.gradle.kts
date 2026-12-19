@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.multirec"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
 
     compileOptions {
@@ -22,4 +22,9 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+dependencies {
+    // Pure-Java LAME port, used to encode the MP3 mix
+    implementation("de.sciss:jump3r:1.0.5")
 }
