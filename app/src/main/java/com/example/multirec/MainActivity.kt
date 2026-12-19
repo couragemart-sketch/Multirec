@@ -37,6 +37,9 @@ class MainActivity : Activity() {
     private val ch = MultiRecorder.CHANNELS
     private lateinit var prefs: SharedPreferences
     private lateinit var recorder: MultiRecorder
+    private lateinit var usbCap: UsbCapture
+    private lateinit var directBox: CheckBox
+    private var activeCap: Capture? = null
     private lateinit var songView: TextView
     private lateinit var takeView: TextView
     private lateinit var timerView: TextView
@@ -98,6 +101,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("multirec", MODE_PRIVATE)
         recorder = MultiRecorder(this)
+        usbCap = UsbCapture(this)
         song = prefs.getString("song", "") ?: ""
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
@@ -205,6 +209,16 @@ class MainActivity : Activity() {
         testParams.topMargin = dp(20)
         root.addView(testRow, testParams)
 
+        directBox = CheckBox(this)
+        directBox.text = "Direct USB mode (experimental)"
+        directBox.setTextColor(cText)
+        directBox.buttonTintList = ColorStateList.valueOf(cAccent)
+        directBox.isChecked = prefs.getBoolean("direct", false)
+        val directParams = LinearLayout.LayoutParams(wrap, wrap)
+        directParams.gravity = Gravity.CENTER_HORIZONTAL
+        directParams.topMargin = dp(8)
+        root.addView(directBox, directParams)
+
         recBtn = label("REC", 18f, Color.WHITE, true)
         recBtn.gravity = Gravity.CENTER
         recBtn.background = shape(cRed, 0f, true)
@@ -242,6 +256,7 @@ class MainActivity : Activity() {
         for (i in 0 until ch) if (checks[i].isChecked) mask = mask or (1 shl i)
         val e = prefs.edit()
         e.putInt("sel", mask)
+        e.putBoolean("direct", directBox.isChecked)
         for (i in 0 until ch) e.putString("name$i", nameFields[i].text.toString())
         e.apply()
         if (previewing) stopPreview(null)
@@ -331,6 +346,12 @@ class MainActivity : Activity() {
         b.show()
     }
 
+    private fun pick(): Capture {
+        val c: Capture = if (directBox.isChecked) usbCap else recorder
+        activeCap = c
+        return c
+    }
+
     // ---- input test --------------------------------------------------------
 
     private fun togglePreview() {
@@ -344,15 +365,16 @@ class MainActivity : Activity() {
             stopPreview(null)
             return
         }
-        val error = recorder.start(BooleanArray(ch)) { peaks -> showLevels(peaks) }
+        val cap = pick()
+        val error = cap.start(BooleanArray(ch)) { peaks -> showLevels(peaks) }
         if (error != null) {
             statusView.text = error
             return
         }
         previewing = true
         testBtn.text = "Stop test"
-        previewHeader = "Test mode - nothing is saved\n${recorder.activeChannels} channels open\n" +
-            recorder.describeUsbInput()
+        previewHeader = "Test mode - nothing is saved\n${cap.channelCount()} channels open\n" +
+            cap.describe()
         statusView.text = previewHeader
     }
 
@@ -361,7 +383,7 @@ class MainActivity : Activity() {
         testBtn.text = "Test inputs"
         testBtn.isEnabled = false
         recBtn.isEnabled = false
-        recorder.stop {
+        (activeCap ?: recorder).stop {
             clearMeters()
             testBtn.isEnabled = true
             recBtn.isEnabled = true
@@ -394,7 +416,7 @@ class MainActivity : Activity() {
             statusView.text = "Select at least one channel to record."
             return
         }
-        val error = recorder.start(selected) { peaks -> showLevels(peaks) }
+        val error = pick().start(selected) { peaks -> showLevels(peaks) }
         if (error != null) {
             statusView.text = error
             return
@@ -419,7 +441,7 @@ class MainActivity : Activity() {
         val take = recTake
         val sel = recSelected
         val names = recNames
-        recorder.stop {
+        (activeCap ?: recorder).stop {
             Thread {
                 val msg = Exporter.export(applicationContext, s, take, names, sel)
                 runOnUiThread {
@@ -469,7 +491,9 @@ class MainActivity : Activity() {
         }
         if (previewing) {
             val live = peaks.indices.filter { peaks[it] > 150 }.joinToString(", ") { "CH${it + 1}" }
-            statusView.text = previewHeader + "\nSignal on: " + live.ifEmpty { "none yet" }
+            val extra = activeCap?.liveInfo() ?: ""
+            statusView.text = previewHeader + "\nSignal on: " + live.ifEmpty { "none yet" } +
+                (if (extra.isEmpty()) "" else "\n" + extra)
         }
     }
 }

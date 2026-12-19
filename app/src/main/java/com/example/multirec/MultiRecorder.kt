@@ -18,7 +18,7 @@ import java.io.FileOutputStream
  * channels you selected (one raw temp file per channel). With nothing selected
  * it only reports levels, which is how the input test works.
  */
-class MultiRecorder(private val context: Context) {
+class MultiRecorder(private val context: Context) : Capture {
 
     companion object {
         const val SAMPLE_RATE = 48000
@@ -33,6 +33,10 @@ class MultiRecorder(private val context: Context) {
         private set
 
     private fun rawFile(i: Int) = File(context.cacheDir, "ch${i + 1}.raw")
+
+    override fun channelCount() = activeChannels
+    override fun describe() = describeUsbInput()
+    override fun liveInfo() = ""
 
     private fun findUsbInput(): AudioDeviceInfo? {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -60,7 +64,7 @@ class MultiRecorder(private val context: Context) {
 
     /** Returns null on success, or an error message. onPeaks runs on the main thread. */
     @SuppressLint("MissingPermission")
-    fun start(selected: BooleanArray, onPeaks: (IntArray) -> Unit): String? {
+    override fun start(selected: BooleanArray, onPeaks: (IntArray) -> Unit): String? {
         val device = findUsbInput()
             ?: return "No USB audio interface found. Plug in the M6 first."
 
@@ -133,7 +137,7 @@ class MultiRecorder(private val context: Context) {
     }
 
     /** Stops capturing. onDone runs on the main thread once the raw files are complete. */
-    fun stop(onDone: () -> Unit) {
+    override fun stop(onDone: () -> Unit) {
         running = false
         val main = Handler(Looper.getMainLooper())
         Thread {

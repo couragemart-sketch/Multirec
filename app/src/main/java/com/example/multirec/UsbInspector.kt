@@ -19,43 +19,37 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
+/** One audio streaming interface setting, read from the raw USB descriptors. */
+class UsbAlt(val ifNum: Int, val alt: Int, val proto: Int, val numEndpoints: Int) {
+    var channels = 0
+    var subslot = 0
+    var bits = 0
+    var epAddr = -1
+    var epAttr = 0
+    var epMax = 0
+    var epInterval = 0
+}
+
+class UsbAnalysis(val alts: List<UsbAlt>, val controlIf: Int, val clockId: Int)
+
 /**
  * Reads the raw USB descriptors of the connected audio interface and prints
- * what it really offers (channels, bit depth, endpoints), bypassing Android's
- * audio system. Used to plan direct USB capture.
+ * what it really offers. Also shared helpers for direct USB capture.
  */
 object UsbInspector {
 
     private const val ACTION = "com.example.multirec.USB_PERMISSION"
 
-    private class Alt(val ifNum: Int, val alt: Int, val proto: Int, val numEndpoints: Int) {
-        var channels = 0
-        var subslot = 0
-        var bits = 0
-        var epAddr = -1
-        var epAttr = 0
-        var epMax = 0
-        var epInterval = 0
-    }
-
     private fun u8(b: ByteArray, i: Int) = b[i].toInt() and 0xFF
 
-    fun inspect(activity: Activity) {
-        val um = activity.getSystemService(Context.USB_SERVICE) as UsbManager
-        val device = um.deviceList.values.firstOrNull { d ->
+    fun findAudioDevice(um: UsbManager): UsbDevice? =
+        um.deviceList.values.firstOrNull { d ->
             (0 until d.interfaceCount).any { idx ->
                 d.getInterface(idx).interfaceClass == UsbConstants.USB_CLASS_AUDIO
             }
         }
-        if (device == null) {
-            show(activity, "No USB audio device found.\nPlug in the M6 with a data cable and try again.")
-            return
-        }
-        if (um.hasPermission(device)) {
-            show(activity, report(um, device))
-            return
-        }
 
+    fun requestPermission(activity: Activity, um: UsbManager, device: UsbDevice, onDone: () -> Unit) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 try {
@@ -63,8 +57,7 @@ object UsbInspector {
                 } catch (e: Exception) {
                     // already unregistered
                 }
-                if (um.hasPermission(device)) show(activity, report(um, device))
-                else show(activity, "USB permission was refused.")
+                onDone()
             }
         }
         val filter = IntentFilter(ACTION)
@@ -77,6 +70,23 @@ object UsbInspector {
         var flags = PendingIntent.FLAG_UPDATE_CURRENT
         if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
         um.requestPermission(device, PendingIntent.getBroadcast(activity, 0, intent, flags))
+    }
+
+    fun inspect(activity: Activity) {
+        val um = activity.getSystemService(Context.USB_SERVICE) as UsbManager
+        val device = findAudioDevice(um)
+        if (device == null) {
+            show(activity, "No USB audio device found.\nPlug in the M6 with a data cable and try again.")
+            return
+        }
+        if (um.hasPermission(device)) {
+            show(activity, report(um, device))
+            return
+        }
+        requestPermission(activity, um, device) {
+            if (um.hasPermission(device)) show(activity, report(um, device))
+            else show(activity, "USB permission was refused.")
+        }
     }
 
     private fun report(um: UsbManager, d: UsbDevice): String {
@@ -95,13 +105,47 @@ object UsbInspector {
             return sb.toString()
         }
         sb.append("Descriptor bytes: ${raw.size}\n\n")
-        parse(raw, sb)
+        val an = analyze(raw)
+        sb.append("Control interface: ${an.controlIf}   Clock source ID: ${an.clockId}\n\n")
+        var bestIn: UsbAlt? = null
+        for (a in an.alts) {
+            val ver = if (a.proto == 0x20) "UAC2" else "UAC1"
+            if (a.epAddr < 0) {
+                sb.append("If ${a.ifNum} alt ${a.alt}: $ver idle (no endpoint)\n")
+                continue
+            }
+            val isIn = (a.epAddr and 0x80) != 0
+            val sync = when ((a.epAttr shr 2) and 3) {
+                1 -> "async"
+                2 -> "adaptive"
+                3 -> "sync"
+                else -> "none"
+            }
+            sb.append(
+                String.format(
+                    "If %d alt %d: %s %s %dch %dB/%dbit ep 0x%02x max %d int %d %s\n",
+                    a.ifNum, a.alt, ver, if (isIn) "IN" else "OUT",
+                    a.channels, a.subslot, a.bits, a.epAddr, a.epMax, a.epInterval, sync
+                )
+            )
+            if (isIn) {
+                val b = bestIn
+                if (b == null || a.channels > b.channels) bestIn = a
+            }
+        }
+        val b = bestIn
+        sb.append("\n")
+        if (b == null) {
+            sb.append("No capture (IN) setting found.")
+        } else {
+            sb.append("Capture: up to ${b.channels} channels (interface ${b.ifNum}, alt ${b.alt}).")
+        }
         return sb.toString()
     }
 
-    private fun parse(raw: ByteArray, sb: StringBuilder) {
-        val alts = ArrayList<Alt>()
-        var cur: Alt? = null
+    fun analyze(raw: ByteArray): UsbAnalysis {
+        val alts = ArrayList<UsbAlt>()
+        var cur: UsbAlt? = null
         var inControl = false
         var controlIf = -1
         var clockId = -1
@@ -122,7 +166,7 @@ object UsbInspector {
                         inControl = cls == 1 && sub == 1
                         if (inControl) controlIf = num
                         if (cls == 1 && sub == 2) {
-                            val a = Alt(num, altSet, proto, nEp)
+                            val a = UsbAlt(num, altSet, proto, nEp)
                             alts.add(a)
                             cur = a
                         } else {
@@ -164,41 +208,7 @@ object UsbInspector {
             }
             pos += len
         }
-
-        sb.append("Control interface: $controlIf   Clock source ID: $clockId\n\n")
-        var bestIn: Alt? = null
-        for (a in alts) {
-            val ver = if (a.proto == 0x20) "UAC2" else "UAC1"
-            if (a.epAddr < 0) {
-                sb.append("If ${a.ifNum} alt ${a.alt}: $ver idle (no endpoint)\n")
-                continue
-            }
-            val isIn = (a.epAddr and 0x80) != 0
-            val sync = when ((a.epAttr shr 2) and 3) {
-                1 -> "async"
-                2 -> "adaptive"
-                3 -> "sync"
-                else -> "none"
-            }
-            sb.append(
-                String.format(
-                    "If %d alt %d: %s %s %dch %dB/%dbit ep 0x%02x max %d int %d %s\n",
-                    a.ifNum, a.alt, ver, if (isIn) "IN" else "OUT",
-                    a.channels, a.subslot, a.bits, a.epAddr, a.epMax, a.epInterval, sync
-                )
-            )
-            if (isIn) {
-                val b = bestIn
-                if (b == null || a.channels > b.channels) bestIn = a
-            }
-        }
-        val b = bestIn
-        sb.append("\n")
-        if (b == null) {
-            sb.append("No capture (IN) setting found.")
-        } else {
-            sb.append("Capture: up to ${b.channels} channels (interface ${b.ifNum}, alt ${b.alt}).")
-        }
+        return UsbAnalysis(alts, controlIf, clockId)
     }
 
     private fun show(activity: Activity, text: String) {
