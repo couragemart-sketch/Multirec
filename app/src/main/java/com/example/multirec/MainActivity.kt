@@ -3,6 +3,7 @@ package com.example.multirec
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.text.InputType
 import android.view.Gravity
 import android.view.WindowManager
@@ -40,12 +42,16 @@ class MainActivity : Activity() {
     private lateinit var timerView: TextView
     private lateinit var statusView: TextView
     private lateinit var recBtn: TextView
+    private lateinit var testBtn: TextView
     private val checks = ArrayList<CheckBox>()
     private val nameFields = ArrayList<EditText>()
     private val bars = ArrayList<LevelBar>()
+    private val dbViews = ArrayList<TextView>()
 
     private var song = ""
     private var recording = false
+    private var previewing = false
+    private var previewHeader = ""
     private var startMs = 0L
     private var recTake = 1
     private var recSelected = BooleanArray(ch)
@@ -78,6 +84,16 @@ class MainActivity : Activity() {
         return v
     }
 
+    private fun pill(t: String): TextView {
+        val v = label(t, 13f, cAccent, true)
+        v.background = shape(cCard, dp(18).toFloat())
+        v.setPadding(dp(14), dp(8), dp(14), dp(8))
+        return v
+    }
+
+    private fun hasMic() =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("multirec", MODE_PRIVATE)
@@ -85,6 +101,9 @@ class MainActivity : Activity() {
         song = prefs.getString("song", "") ?: ""
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
+
+        val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+        val match = LinearLayout.LayoutParams.MATCH_PARENT
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
@@ -102,15 +121,28 @@ class MainActivity : Activity() {
         takeView = label("", 14f, cAccent)
         root.addView(takeView)
 
+        // Recent songs / open folder
+        val pills = LinearLayout(this)
+        pills.orientation = LinearLayout.HORIZONTAL
+        val recentBtn = pill("Recent songs")
+        recentBtn.setOnClickListener { if (!recording) showRecents() }
+        val folderBtn = pill("Open folder")
+        folderBtn.setOnClickListener { openFolder() }
+        pills.addView(recentBtn)
+        val folderParams = LinearLayout.LayoutParams(wrap, wrap)
+        folderParams.leftMargin = dp(10)
+        pills.addView(folderBtn, folderParams)
+        val pillsParams = LinearLayout.LayoutParams(wrap, wrap)
+        pillsParams.topMargin = dp(14)
+        root.addView(pills, pillsParams)
+
         // Channel card
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
         card.background = shape(cCard, dp(20).toFloat())
         card.setPadding(dp(16), dp(12), dp(16), dp(6))
-        val cardParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        )
-        cardParams.topMargin = dp(24)
+        val cardParams = LinearLayout.LayoutParams(match, wrap)
+        cardParams.topMargin = dp(20)
         root.addView(card, cardParams)
 
         val savedMask = prefs.getInt("sel", 3)
@@ -127,6 +159,11 @@ class MainActivity : Activity() {
             et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             et.alpha = if (cb.isChecked) 1f else 0.45f
 
+            val db = label("", 12f, cMuted)
+            db.typeface = Typeface.MONOSPACE
+            db.gravity = Gravity.END
+            db.minWidth = dp(64)
+
             val bar = LevelBar(this)
             bar.active = cb.isChecked
             cb.setOnCheckedChangeListener { _, on ->
@@ -138,26 +175,35 @@ class MainActivity : Activity() {
             top.orientation = LinearLayout.HORIZONTAL
             top.gravity = Gravity.CENTER_VERTICAL
             top.addView(cb)
-            top.addView(et, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            top.addView(et, LinearLayout.LayoutParams(0, wrap, 1f))
+            top.addView(db)
             card.addView(top)
 
-            val barParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8))
+            val barParams = LinearLayout.LayoutParams(match, dp(8))
             barParams.setMargins(dp(8), 0, dp(8), dp(10))
             card.addView(bar, barParams)
 
             checks.add(cb)
             nameFields.add(et)
             bars.add(bar)
+            dbViews.add(db)
         }
 
-        // Record button, timer, status
+        // Test inputs, record button, timer, status
+        testBtn = pill("Test inputs")
+        testBtn.setOnClickListener { togglePreview() }
+        val testParams = LinearLayout.LayoutParams(wrap, wrap)
+        testParams.gravity = Gravity.CENTER_HORIZONTAL
+        testParams.topMargin = dp(20)
+        root.addView(testBtn, testParams)
+
         recBtn = label("REC", 18f, Color.WHITE, true)
         recBtn.gravity = Gravity.CENTER
         recBtn.background = shape(cRed, 0f, true)
         recBtn.setOnClickListener { toggle() }
         val recParams = LinearLayout.LayoutParams(dp(96), dp(96))
         recParams.gravity = Gravity.CENTER_HORIZONTAL
-        recParams.topMargin = dp(28)
+        recParams.topMargin = dp(16)
         root.addView(recBtn, recParams)
 
         timerView = label("00:00", 22f, cText)
@@ -166,7 +212,7 @@ class MainActivity : Activity() {
         timerView.setPadding(0, dp(12), 0, 0)
         root.addView(timerView)
 
-        statusView = label("Pick your channels, then hit REC.", 14f, cMuted)
+        statusView = label("Tap Test inputs to check your channels, then hit REC.", 14f, cMuted)
         statusView.gravity = Gravity.CENTER
         statusView.setPadding(0, dp(8), 0, 0)
         root.addView(statusView)
@@ -178,9 +224,7 @@ class MainActivity : Activity() {
         setContentView(scroll)
 
         updateLabels()
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-        }
+        if (!hasMic()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         askSong(song.isNotEmpty())
     }
 
@@ -192,7 +236,10 @@ class MainActivity : Activity() {
         e.putInt("sel", mask)
         for (i in 0 until ch) e.putString("name$i", nameFields[i].text.toString())
         e.apply()
+        if (previewing) stopPreview(null)
     }
+
+    // ---- songs -------------------------------------------------------------
 
     private fun takeKey(s: String) = "take_" + Exporter.clean(s)
     private fun nextTake() = prefs.getInt(takeKey(song), 0) + 1
@@ -206,6 +253,50 @@ class MainActivity : Activity() {
         song = s.trim()
         prefs.edit().putString("song", song).apply()
         updateLabels()
+    }
+
+    private fun recents(): List<String> =
+        (prefs.getString("recents", "") ?: "").split("\n").filter { it.isNotBlank() }
+
+    private fun addRecent(s: String) {
+        val list = ArrayList<String>()
+        list.add(s)
+        for (r in recents()) if (r != s) list.add(r)
+        prefs.edit().putString("recents", list.take(15).joinToString("\n")).apply()
+    }
+
+    private fun showRecents() {
+        val list = recents()
+        if (list.isEmpty()) {
+            statusView.text = "No songs yet. Record a take first."
+            return
+        }
+        val items = list.map { s ->
+            val n = prefs.getInt(takeKey(s), 0)
+            "$s   -   $n take" + (if (n == 1) "" else "s")
+        }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Recent songs")
+            .setItems(items) { _, i -> setSong(list[i]) }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun openFolder() {
+        if (song.isEmpty()) {
+            statusView.text = "Name your song first."
+            return
+        }
+        val id = "primary:Music/MultiRec/" + Exporter.clean(song)
+        val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", id)
+        val intent = Intent(Intent.ACTION_VIEW)
+        intent.setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            statusView.text = "Open your Files app, then Music > MultiRec > " + Exporter.clean(song)
+        }
     }
 
     private fun askSong(cancelable: Boolean) {
@@ -227,14 +318,59 @@ class MainActivity : Activity() {
                 val s = input.text.toString().trim()
                 if (s.isEmpty()) askSong(false) else setSong(s)
             }
+        if (recents().isNotEmpty()) b.setNeutralButton("Recent") { _, _ -> showRecents() }
         if (cancelable) b.setNegativeButton("Cancel", null)
         b.show()
     }
 
+    // ---- input test --------------------------------------------------------
+
+    private fun togglePreview() {
+        if (recording) return
+        if (!hasMic()) {
+            statusView.text = "Microphone permission is needed. Allow it, then tap again."
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        if (previewing) {
+            stopPreview(null)
+            return
+        }
+        val error = recorder.start(BooleanArray(ch)) { peaks -> showLevels(peaks) }
+        if (error != null) {
+            statusView.text = error
+            return
+        }
+        previewing = true
+        testBtn.text = "Stop test"
+        previewHeader = "Test mode - nothing is saved\n${recorder.activeChannels} channels open\n" +
+            recorder.describeUsbInput()
+        statusView.text = previewHeader
+    }
+
+    private fun stopPreview(then: (() -> Unit)?) {
+        previewing = false
+        testBtn.text = "Test inputs"
+        testBtn.isEnabled = false
+        recBtn.isEnabled = false
+        recorder.stop {
+            clearMeters()
+            testBtn.isEnabled = true
+            recBtn.isEnabled = true
+            if (then == null) statusView.text = "Test stopped." else then()
+        }
+    }
+
+    // ---- recording ---------------------------------------------------------
+
     private fun toggle() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!hasMic()) {
             statusView.text = "Microphone permission is needed. Allow it, then tap REC again."
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            return
+        }
+        if (previewing) {
+            stopPreview { startRecording() }
             return
         }
         if (!recording) startRecording() else stopRecording()
@@ -280,10 +416,11 @@ class MainActivity : Activity() {
                 val msg = Exporter.export(applicationContext, s, take, names, sel)
                 runOnUiThread {
                     prefs.edit().putInt(takeKey(s), take).apply()
+                    addRecent(s)
                     updateLabels()
                     statusView.text = msg
                     recBtn.isEnabled = true
-                    bars.forEach { it.level = 0f }
+                    clearMeters()
                 }
             }.start()
         }
@@ -291,6 +428,8 @@ class MainActivity : Activity() {
 
     private fun setUiRecording(rec: Boolean) {
         recBtn.text = if (rec) "STOP" else "REC"
+        testBtn.isEnabled = !rec
+        testBtn.alpha = if (rec) 0.4f else 1f
         for (i in 0 until ch) {
             checks[i].isEnabled = !rec
             nameFields[i].isEnabled = !rec
@@ -299,13 +438,30 @@ class MainActivity : Activity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
+    // ---- meters ------------------------------------------------------------
+
     private fun toLevel(peak: Int): Float {
         if (peak <= 0) return 0f
         val db = 20.0 * log10(peak / 32768.0)
         return ((db + 60.0) / 60.0).coerceIn(0.0, 1.0).toFloat()
     }
 
+    private fun clearMeters() {
+        for (i in 0 until ch) {
+            bars[i].level = 0f
+            dbViews[i].text = ""
+        }
+    }
+
     private fun showLevels(peaks: IntArray) {
-        for (i in peaks.indices) bars[i].level = toLevel(peaks[i])
+        for (i in peaks.indices) {
+            bars[i].level = toLevel(peaks[i])
+            dbViews[i].text = if (peaks[i] <= 0) "-inf"
+            else String.format("%.0f dB", 20.0 * log10(peaks[i] / 32768.0))
+        }
+        if (previewing) {
+            val live = peaks.indices.filter { peaks[it] > 150 }.joinToString(", ") { "CH${it + 1}" }
+            statusView.text = previewHeader + "\nSignal on: " + live.ifEmpty { "none yet" }
+        }
     }
 }

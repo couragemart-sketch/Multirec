@@ -6,6 +6,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
 import java.io.BufferedOutputStream
@@ -14,8 +15,8 @@ import java.io.FileOutputStream
 
 /**
  * Captures all channels of the USB interface at once, but only writes the
- * channels you selected (one raw temp file per channel). Exporter turns
- * those into WAV files and a mix when you stop.
+ * channels you selected (one raw temp file per channel). With nothing selected
+ * it only reports levels, which is how the input test works.
  */
 class MultiRecorder(private val context: Context) {
 
@@ -41,6 +42,22 @@ class MultiRecorder(private val context: Context) {
         }
     }
 
+    /** What Android says about the USB input, for troubleshooting. */
+    fun describeUsbInput(): String {
+        val d = findUsbInput() ?: return "No USB audio input found"
+        val counts = d.channelCounts.joinToString(",")
+        val rates = d.sampleRates.joinToString(",")
+        return "${d.productName}: Android offers ${counts.ifEmpty { "unknown" }} channels" +
+            " at ${rates.ifEmpty { "any rate" }} Hz"
+    }
+
+    private fun build(format: AudioFormat, bufferBytes: Int, source: Int): AudioRecord =
+        AudioRecord.Builder()
+            .setAudioSource(source)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferBytes)
+            .build()
+
     /** Returns null on success, or an error message. onPeaks runs on the main thread. */
     @SuppressLint("MissingPermission")
     fun start(selected: BooleanArray, onPeaks: (IntArray) -> Unit): String? {
@@ -54,13 +71,15 @@ class MultiRecorder(private val context: Context) {
             .build()
 
         val bufferBytes = 4096 * CHANNELS * 2 * 4
+        // UNPROCESSED avoids Android's voice processing; fall back to MIC if refused.
         val rec = try {
-            AudioRecord.Builder()
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .build()
+            build(format, bufferBytes, MediaRecorder.AudioSource.UNPROCESSED)
         } catch (e: Exception) {
-            return "Could not open $CHANNELS input channels: ${e.message}"
+            try {
+                build(format, bufferBytes, MediaRecorder.AudioSource.MIC)
+            } catch (e2: Exception) {
+                return "Could not open $CHANNELS input channels: ${e2.message}"
+            }
         }
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
@@ -113,7 +132,7 @@ class MultiRecorder(private val context: Context) {
         return null
     }
 
-    /** Stops recording. onDone runs on the main thread once the raw files are complete. */
+    /** Stops capturing. onDone runs on the main thread once the raw files are complete. */
     fun stop(onDone: () -> Unit) {
         running = false
         val main = Handler(Looper.getMainLooper())
