@@ -192,10 +192,18 @@ class MainActivity : Activity() {
         // Test inputs, record button, timer, status
         testBtn = pill("Test inputs")
         testBtn.setOnClickListener { togglePreview() }
+        val usbBtn = pill("USB info")
+        usbBtn.setOnClickListener { if (!recording && !previewing) UsbInspector.inspect(this) }
+        val testRow = LinearLayout(this)
+        testRow.orientation = LinearLayout.HORIZONTAL
+        testRow.addView(testBtn)
+        val usbParams = LinearLayout.LayoutParams(wrap, wrap)
+        usbParams.leftMargin = dp(10)
+        testRow.addView(usbBtn, usbParams)
         val testParams = LinearLayout.LayoutParams(wrap, wrap)
         testParams.gravity = Gravity.CENTER_HORIZONTAL
         testParams.topMargin = dp(20)
-        root.addView(testBtn, testParams)
+        root.addView(testRow, testParams)
 
         recBtn = label("REC", 18f, Color.WHITE, true)
         recBtn.gravity = Gravity.CENTER
