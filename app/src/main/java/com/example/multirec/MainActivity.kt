@@ -3,6 +3,7 @@ package com.example.multirec
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ContentUris
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -15,14 +16,18 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.log10
 
 class MainActivity : Activity() {
@@ -91,7 +96,19 @@ class MainActivity : Activity() {
         val v = label(t, 13f, cAccent, true)
         v.background = shape(cCard, dp(18).toFloat())
         v.setPadding(dp(14), dp(8), dp(14), dp(8))
+        feedback(v)
         return v
+    }
+
+    /** Dims a view while it is pressed so taps feel responsive. */
+    private fun feedback(v: View) {
+        v.setOnTouchListener { view, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> view.alpha = 0.55f
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.alpha = 1f
+            }
+            false
+        }
     }
 
     private fun hasMic() =
@@ -128,14 +145,9 @@ class MainActivity : Activity() {
         // Recent songs / open folder
         val pills = LinearLayout(this)
         pills.orientation = LinearLayout.HORIZONTAL
-        val recentBtn = pill("Recent songs")
+        val recentBtn = pill("My songs")
         recentBtn.setOnClickListener { if (!recording) showRecents() }
-        val folderBtn = pill("Open folder")
-        folderBtn.setOnClickListener { openFolder() }
         pills.addView(recentBtn)
-        val folderParams = LinearLayout.LayoutParams(wrap, wrap)
-        folderParams.leftMargin = dp(10)
-        pills.addView(folderBtn, folderParams)
         val pillsParams = LinearLayout.LayoutParams(wrap, wrap)
         pillsParams.topMargin = dp(14)
         root.addView(pills, pillsParams)
@@ -223,6 +235,7 @@ class MainActivity : Activity() {
         recBtn.gravity = Gravity.CENTER
         recBtn.background = shape(cRed, 0f, true)
         recBtn.setOnClickListener { toggle() }
+        feedback(recBtn)
         val recParams = LinearLayout.LayoutParams(dp(96), dp(96))
         recParams.gravity = Gravity.CENTER_HORIZONTAL
         recParams.topMargin = dp(16)
@@ -278,47 +291,113 @@ class MainActivity : Activity() {
         updateLabels()
     }
 
-    private fun recents(): List<String> =
-        (prefs.getString("recents", "") ?: "").split("\n").filter { it.isNotBlank() }
+    // ---- library: songs and takes saved in Music/MultiRec ---------------------
 
-    private fun addRecent(s: String) {
-        val list = ArrayList<String>()
-        list.add(s)
-        for (r in recents()) if (r != s) list.add(r)
-        prefs.edit().putString("recents", list.take(15).joinToString("\n")).apply()
+    private class Row(
+        val song: String,
+        val take: String,
+        val name: String,
+        val id: Long,
+        val mime: String
+    )
+
+    /** Lists the audio files this app saved, newest first. */
+    private fun queryRows(songFilter: String?): List<Row> {
+        val rows = ArrayList<Row>()
+        val proj = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.RELATIVE_PATH,
+            MediaStore.Audio.Media.MIME_TYPE
+        )
+        val like = "Music/MultiRec/" +
+            (if (songFilter == null) "" else Exporter.clean(songFilter) + "/") + "%"
+        val c = contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, proj,
+            MediaStore.Audio.Media.RELATIVE_PATH + " LIKE ?", arrayOf(like),
+            MediaStore.Audio.Media.DATE_ADDED + " DESC"
+        ) ?: return rows
+        c.use {
+            while (it.moveToNext()) {
+                val parts = (it.getString(2) ?: "").split("/").filter { p -> p.isNotEmpty() }
+                if (parts.size < 3) continue
+                rows.add(
+                    Row(
+                        parts[2], parts.getOrElse(3) { "" }, it.getString(1) ?: "",
+                        it.getLong(0), it.getString(3) ?: "audio/*"
+                    )
+                )
+            }
+        }
+        return rows
+    }
+
+    private fun recents(): List<String> = queryRows(null).map { it.song }.distinct()
+
+    private fun rowUri(r: Row) =
+        ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, r.id)
+
+    private fun playRow(r: Row) {
+        val i = Intent(Intent.ACTION_VIEW)
+        i.setDataAndType(rowUri(r), r.mime)
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app found to play this file", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareRow(r: Row) {
+        val i = Intent(Intent.ACTION_SEND)
+        i.type = r.mime
+        i.putExtra(Intent.EXTRA_STREAM, rowUri(r))
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try {
+            startActivity(Intent.createChooser(i, "Share " + r.name))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Could not share this file", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun showRecents() {
-        val list = recents()
-        if (list.isEmpty()) {
-            statusView.text = "No songs yet. Record a take first."
+        val rows = queryRows(null)
+        val songs = rows.map { it.song }.distinct()
+        if (songs.isEmpty()) {
+            statusView.text = "No recordings yet. Record a take first."
             return
         }
-        val items = list.map { s ->
-            val n = prefs.getInt(takeKey(s), 0)
-            "$s   -   $n take" + (if (n == 1) "" else "s")
+        val items = songs.map { s ->
+            val takes = rows.filter { it.song == s }.map { it.take }.distinct().size
+            s + "   -   " + takes + " take" + (if (takes == 1) "" else "s")
         }.toTypedArray()
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Recent songs")
-            .setItems(items) { _, i -> setSong(list[i]) }
+            .setTitle("My songs")
+            .setItems(items) { _, i -> showSong(songs[i]) }
             .setNegativeButton("Close", null)
             .show()
     }
 
-    private fun openFolder() {
-        if (song.isEmpty()) {
-            statusView.text = "Name your song first."
-            return
-        }
-        val id = "primary:Music/MultiRec/" + Exporter.clean(song)
-        val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", id)
-        val intent = Intent(Intent.ACTION_VIEW)
-        intent.setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            statusView.text = "Open your Files app, then Music > MultiRec > " + Exporter.clean(song)
+    private fun showSong(s: String) {
+        val rows = queryRows(s)
+        val labels = ArrayList<String>()
+        labels.add("Record a new take in this song")
+        for (r in rows) labels.add(r.take + "  -  " + r.name)
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(s + "\nTap to play, long-press to share")
+            .setItems(labels.toTypedArray()) { _, i ->
+                if (i == 0) setSong(s) else playRow(rows[i - 1])
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        dlg.show()
+        dlg.listView.setOnItemLongClickListener { _, _, pos, _ ->
+            if (pos > 0) {
+                shareRow(rows[pos - 1])
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -436,21 +515,25 @@ class MainActivity : Activity() {
         ui.removeCallbacks(ticker)
         setUiRecording(false)
         recBtn.isEnabled = false
-        statusView.text = "Saving files and building the mix..."
+        statusView.text = "Finishing take..."
         val s = song
         val take = recTake
         val sel = recSelected
         val names = recNames
         (activeCap ?: recorder).stop {
+            // Move the raw files aside so the next take can start straight away,
+            // then save the WAV files and the mix in the background.
+            val prefix = Exporter.stash(applicationContext, sel)
+            prefs.edit().putInt(takeKey(s), take).apply()
+            updateLabels()
+            clearMeters()
+            recBtn.isEnabled = true
+            statusView.text = "Take $take captured. Saving files and the mix in the background..."
             Thread {
-                val msg = Exporter.export(applicationContext, s, take, names, sel)
+                val msg = Exporter.export(applicationContext, s, take, names, sel, prefix)
                 runOnUiThread {
-                    prefs.edit().putInt(takeKey(s), take).apply()
-                    addRecent(s)
-                    updateLabels()
-                    statusView.text = msg
-                    recBtn.isEnabled = true
-                    clearMeters()
+                    Toast.makeText(this, "Take $take saved", Toast.LENGTH_SHORT).show()
+                    if (!recording && !previewing) statusView.text = msg
                 }
             }.start()
         }

@@ -26,15 +26,39 @@ class UsbCapture(private val activity: Activity) : Capture {
     @Volatile private var failure = ""
     private var channels = 0
     private var info = ""
+    @Volatile private var diag = ""
+    private val lastFrame = ByteArray(24)
 
     override fun channelCount() = channels
     override fun describe() = info
     override fun liveInfo(): String {
         if (!running && failure.isEmpty()) return ""
-        return "Direct USB: " + UsbNative.stats() + (if (failure.isEmpty()) "" else "\n" + failure)
+        return "Direct USB: " + UsbNative.stats() +
+            (if (diag.isEmpty()) "" else "\n" + diag) +
+            (if (failure.isEmpty()) "" else "\n" + failure)
     }
 
     private fun rawFile(i: Int) = File(activity.cacheDir, "ch${i + 1}.raw")
+
+    private fun sameSlot(b: ByteArray, a: Int, c: Int, n: Int): Boolean {
+        for (k in 0 until n) if (b[a + k] != b[c + k]) return false
+        return true
+    }
+
+    private fun buildDiag(chCount: Int, sub: Int, act: Long, eq01: Long, eq02: Long): String {
+        val sb = StringBuilder()
+        if (act == 0L) {
+            sb.append("ch1: no loud signal yet")
+        } else {
+            sb.append("ch1=ch2 identical: ${100 * eq01 / act}%   ch1=ch3: ${100 * eq02 / act}%")
+        }
+        sb.append("\nraw frame (bytes as received):\n")
+        for (k in 0 until minOf(chCount, 6)) {
+            for (b in 0 until sub) sb.append(String.format("%02x", lastFrame[k * sub + b]))
+            sb.append(' ')
+        }
+        return sb.toString()
+    }
 
     private fun fail(c: UsbDeviceConnection, msg: String): String {
         for (ui in claimed) {
@@ -149,6 +173,9 @@ class UsbCapture(private val activity: Activity) : Capture {
             val chBytes = Array(MultiRecorder.CHANNELS) { ByteArray(maxFrames * 2) }
             val peaks = IntArray(MultiRecorder.CHANNELS)
             var have = 0
+            var act0 = 0L
+            var eq01 = 0L
+            var eq02 = 0L
             var lastReport = SystemClock.elapsedRealtime()
             while (running) {
                 val n = UsbNative.read(buf, have, 100)
@@ -172,6 +199,15 @@ class UsbCapture(private val activity: Activity) : Capture {
                             val a = if (s < 0) -s else s
                             if (a > peaks[ch]) peaks[ch] = a
                         }
+                        val s0 = (chBytes[0][2 * f + 1].toInt() shl 8) or (chBytes[0][2 * f].toInt() and 0xFF)
+                        if (s0 > 64 || s0 < -64) {
+                            act0++
+                            if (chans > 1 && sameSlot(buf, base, base + sub, sub)) eq01++
+                            if (chans > 2 && sameSlot(buf, base, base + 2 * sub, sub)) eq02++
+                        }
+                    }
+                    if (frames > 0) {
+                        System.arraycopy(buf, (frames - 1) * fb, lastFrame, 0, minOf(fb, lastFrame.size))
                     }
                     for (ch in 0 until chans) outs[ch]?.write(chBytes[ch], 0, frames * 2)
                     val rem = total - frames * fb
@@ -183,6 +219,12 @@ class UsbCapture(private val activity: Activity) : Capture {
                     val copy = peaks.copyOf()
                     java.util.Arrays.fill(peaks, 0)
                     lastReport = now
+                    diag = buildDiag(cap.channels, sub, act0, eq01, eq02)
+                    if (act0 > 48000) {
+                        act0 = 0
+                        eq01 = 0
+                        eq02 = 0
+                    }
                     main.post { onPeaks(copy) }
                 }
             }

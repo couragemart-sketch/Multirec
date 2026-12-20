@@ -23,13 +23,24 @@ object Exporter {
     fun clean(s: String): String =
         s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trimEnd('.').ifEmpty { "Untitled" }
 
+    /** Moves the raw capture files aside so a new take can start right away. */
+    fun stash(context: Context, selected: BooleanArray): String {
+        val prefix = "job" + System.currentTimeMillis() + "_"
+        for (i in 0 until CH) {
+            val raw = File(context.cacheDir, "ch${i + 1}.raw")
+            if (selected[i] && raw.exists()) raw.renameTo(File(context.cacheDir, "$prefix${i + 1}.raw"))
+        }
+        return prefix
+    }
+
     /** Runs on a background thread. Returns a short message for the screen. */
     fun export(
         context: Context,
         song: String,
         take: Int,
         names: List<String>,
-        selected: BooleanArray
+        selected: BooleanArray,
+        prefix: String
     ): String {
         val folder = "${clean(song)}/Take $take"
         val rel = "Music/MultiRec/$folder"
@@ -38,7 +49,7 @@ object Exporter {
         var saved = 0
         for (i in 0 until CH) {
             if (!selected[i]) continue
-            val raw = File(context.cacheDir, "ch${i + 1}.raw")
+            val raw = File(context.cacheDir, "$prefix${i + 1}.raw")
             if (!raw.exists() || raw.length() == 0L) continue
             files.add(raw)
             val ok = save(context, "Ch${i + 1} - ${clean(names[i])}.wav", "audio/wav", rel) { out ->
@@ -50,8 +61,8 @@ object Exporter {
         if (files.isEmpty()) return "Nothing was recorded."
 
         val base = "${clean(song)} - Take $take - Mix"
-        val mixWav = File(context.cacheDir, "mix.wav")
-        val mixMp3 = File(context.cacheDir, "mix.mp3")
+        val mixWav = File(context.cacheDir, "${prefix}mix.wav")
+        val mixMp3 = File(context.cacheDir, "${prefix}mix.mp3")
         var mixInfo = ""
         try {
             writeMix(files, mixWav)
@@ -176,7 +187,7 @@ object Exporter {
                 it.name == "run" && it.parameterTypes.size == 1 &&
                     it.parameterTypes[0] == Array<String>::class.java
             } ?: return "encoder entry point not found"
-            val args = arrayOf("-S", "-b", "160", wav.absolutePath, mp3.absolutePath)
+            val args = arrayOf("-S", "-q", "7", "-b", "128", wav.absolutePath, mp3.absolutePath)
             run.invoke(inst, args)
             if (mp3.exists() && mp3.length() > 0) null else "encoder produced no file"
         } catch (t: Throwable) {
